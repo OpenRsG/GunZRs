@@ -268,6 +268,15 @@ fn fly_camera(
 /// Decodes DDS/BMP/TGA/JPEG bytes. `srgb: false` keeps raw values (map.wgsl does gamma math);
 /// use `true` for textures fed to Bevy's StandardMaterial.
 pub fn decode(bytes: &[u8], ext: &str, srgb: bool, sampler: ImageSampler) -> Option<Image> {
+    // Newer Steam data ships some interface atlases as DDS where older data had PNG, so the
+    // file's magic bytes decide the format; the extension is the fallback (TGA has no magic).
+    let ext = match bytes {
+        [b'D', b'D', b'S', b' ', ..] => "dds",
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [0xFF, 0xD8, 0xFF, ..] => "jpeg",
+        [b'B', b'M', ..] => "bmp",
+        _ => ext,
+    };
     Image::from_buffer(
         bytes,
         ImageType::Extension(ext),

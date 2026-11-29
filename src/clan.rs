@@ -57,9 +57,12 @@ const ELO_SCALE: f32 = 400.0;
 const CELL: f32 = 100.0;
 const COLUMNS: u32 = 10;
 /// Retail `claniconinfo.xml` `SOURCE`s, loaded from `interface/loadable/` (the `interface/default`
-/// copy of the emblem atlas holds one logo only).
-const ICON_SOURCE: &str = "clanicon_00.png";
-const BACK_SOURCE: &str = "clanbg_00.png";
+/// copy of the emblem atlas holds one logo only). Prefixes only: older installs ship one atlas
+/// each as `.png` (`clanicon_00.png`), newer Steam builds `.dds` and more than one emblem atlas
+/// (`clanicon_01.dds`).
+const ICON_SOURCE: &str = "clanicon_";
+const BACK_SOURCE: &str = "clanbg_";
+const ATLAS_EXTS: [&str; 2] = ["png", "dds"];
 
 /// Handles of the rivals' members: four each for the 13 rivals (**inferred**: the data has no
 /// names for players).
@@ -78,12 +81,13 @@ const CLAN_HANDLES: [&str; 12] = [
 ];
 
 /// One `<CLANICONINFO>`: `id` is the number of its `ICONID` (`C1000005` -> 1000005), `cell` its
-/// `OFFSET` in the atlas.
+/// `OFFSET` in the atlas `source` (its `SOURCE`, lower case).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub id: u32,
     pub cell: u32,
     pub name: String,
+    pub source: String,
 }
 
 /// The `VISIBLE` emblems and backgrounds of `claniconinfo.xml` (the file lists 100 + 20, 52 + 9 of
@@ -111,7 +115,9 @@ pub fn parse_icons(
         }
         let emblem = get("EMBLEM")? == "TRUE";
         let want = if emblem { ICON_SOURCE } else { BACK_SOURCE };
-        if !get("SOURCE")?.eq_ignore_ascii_case(want) {
+        let source = get("SOURCE")?.to_ascii_lowercase();
+        let (stem, ext) = source.rsplit_once('.').unwrap_or((&source, ""));
+        if !stem.starts_with(want) || !ATLAS_EXTS.contains(&ext) || stem.contains('/') {
             return Err(bad(format!(
                 "claniconinfo.xml: unexpected SOURCE {}",
                 get("SOURCE")?
@@ -122,13 +128,16 @@ pub fn parse_icons(
                 .map_err(|_| bad(format!("claniconinfo.xml: bad number {s:?}")))
         };
         let key = get("NAME")?.trim_start_matches("STR:");
+        // newer Steam builds list visible entries whose text is not in strings.xml yet
+        let Some(name) = names.get(key) else {
+            warn!("claniconinfo.xml: {key} has no text in strings.xml, skipped");
+            continue;
+        };
         let entry = Entry {
             id: num(get("ICONID")?.trim_start_matches('C'))?,
             cell: num(get("OFFSET")?)?,
-            name: names
-                .get(key)
-                .ok_or_else(|| bad(format!("strings.xml: {key} missing")))?
-                .clone(),
+            name: name.clone(),
+            source,
         };
         (if emblem { &mut emblems } else { &mut backs }).push(entry);
     }
@@ -149,8 +158,8 @@ pub struct Rival {
 /// Emblem atlases, the visible entries and the rivals built from them.
 #[derive(Resource, Clone)]
 pub struct ClanArt {
-    icons: Handle<Image>,
-    backs: Handle<Image>,
+    /// Every atlas the entries name, by their lower-case `SOURCE`.
+    atlases: HashMap<String, Handle<Image>>,
     pub emblems: Vec<Entry>,
     pub backgrounds: Vec<Entry>,
     pub rivals: Vec<Rival>,
@@ -168,16 +177,19 @@ impl ClanArt {
             .collect();
         let (emblems, backgrounds) =
             parse_icons(&vfs.read_text("system/claniconinfo.xml")?, &names)?;
-        let mut atlas = |file: &str| {
-            let path = format!("interface/loadable/{file}");
-            decode(&vfs.read(&path)?, "png", true, ImageSampler::linear())
-                .map(|i| images.add(i))
-                .ok_or_else(|| bad(format!("{path}: cannot decode")))
-        };
+        let mut atlases = HashMap::new();
+        for source in emblems.iter().chain(&backgrounds).map(|e| &e.source) {
+            if atlases.contains_key(source) {
+                continue;
+            }
+            let path = format!("interface/loadable/{source}");
+            let image = decode(&vfs.read(&path)?, "png", true, ImageSampler::linear())
+                .ok_or_else(|| bad(format!("{path}: cannot decode")))?;
+            atlases.insert(source.clone(), images.add(image));
+        }
         let rivals = rivals(&emblems, &backgrounds);
         Ok(Self {
-            icons: atlas(ICON_SOURCE)?,
-            backs: atlas(BACK_SOURCE)?,
+            atlases,
             emblems,
             backgrounds,
             rivals,
@@ -192,20 +204,23 @@ impl ClanArt {
         Rect::new(x, y, x + CELL, y + CELL)
     }
 
-    fn node(image: &Handle<Image>, list: &[Entry], id: u32) -> ImageNode {
-        let cell = list.iter().find(|e| e.id == id).map_or(0, |e| e.cell);
+    /// The entry `id` of `list` (its first one when `id` is unknown) as a cut of its atlas.
+    fn node(&self, list: &[Entry], id: u32) -> ImageNode {
+        let Some(e) = list.iter().find(|e| e.id == id).or(list.first()) else {
+            return ImageNode::default();
+        };
         ImageNode {
-            rect: Some(Self::rect(cell)),
-            ..ImageNode::new(image.clone())
+            rect: Some(Self::rect(e.cell)),
+            ..ImageNode::new(self.atlases.get(&e.source).cloned().unwrap_or_default())
         }
     }
 
     pub fn icon(&self, id: u32) -> ImageNode {
-        Self::node(&self.icons, &self.emblems, id)
+        self.node(&self.emblems, id)
     }
 
     pub fn back(&self, id: u32) -> ImageNode {
-        Self::node(&self.backs, &self.backgrounds, id)
+        self.node(&self.backgrounds, id)
     }
 }
 
@@ -1437,6 +1452,33 @@ mod tests {
         assert_eq!(pick_rival(&r, 5000, 0).name, "FLEX");
     }
 
+    /// Newer Steam data: DDS atlases, a second emblem atlas and a visible entry without text.
+    #[test]
+    fn newer_steam_data() {
+        let xml = r#"<XML id="ClanIconInfo">
+  <CLANICONINFO><ICONID>C1000001</ICONID><SOURCE>ClanIcon_00.dds</SOURCE><OFFSET>21</OFFSET><EMBLEM>TRUE</EMBLEM><NAME>STR:CLAN_ICON_1000001</NAME><VISIBLE>TRUE</VISIBLE></CLANICONINFO>
+  <CLANICONINFO><ICONID>C1000101</ICONID><SOURCE>ClanIcon_01.dds</SOURCE><OFFSET>0</OFFSET><EMBLEM>TRUE</EMBLEM><NAME>STR:CLAN_ICON_1000101</NAME><VISIBLE>TRUE</VISIBLE></CLANICONINFO>
+  <CLANICONINFO><ICONID>C2000003</ICONID><SOURCE>ClanBG_00.dds</SOURCE><OFFSET>3</OFFSET><EMBLEM>FALSE</EMBLEM><NAME>STR:CLAN_BG_2000003</NAME><VISIBLE>TRUE</VISIBLE></CLANICONINFO>
+  <CLANICONINFO><ICONID>C2000018</ICONID><SOURCE>ClanBG_00.dds</SOURCE><OFFSET>18</OFFSET><EMBLEM>FALSE</EMBLEM><NAME>STR:CLAN_BG_2000018</NAME><VISIBLE>TRUE</VISIBLE></CLANICONINFO>
+</XML>"#;
+        let names = [
+            ("CLAN_ICON_1000001", "FLEX(Gold)"),
+            ("CLAN_ICON_1000101", "Season(Gold)"),
+            ("CLAN_BG_2000003", "Brushed Steel(Silver)"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+        let (emblems, backs) = parse_icons(xml, &names).unwrap();
+        let sources: Vec<_> = emblems.iter().map(|e| e.source.as_str()).collect();
+        assert_eq!(sources, ["clanicon_00.dds", "clanicon_01.dds"]);
+        assert_eq!(backs.len(), 1, "the background without text is skipped");
+        let bad = xml.replace(
+            "ClanBG_00.dds</SOURCE><OFFSET>3",
+            "../x.dds</SOURCE><OFFSET>3",
+        );
+        assert!(parse_icons(&bad, &names).is_err());
+    }
+
     #[test]
     fn names_points_and_text() {
         assert!(name_ok("Phoenix_1") && name_ok("a b"));
@@ -1501,8 +1543,7 @@ mod tests {
         app.add_message::<KeyboardInput>()
             .add_message::<crate::menu::Toast>()
             .insert_resource(ClanArt {
-                icons: default(),
-                backs: default(),
+                atlases: default(),
                 emblems,
                 backgrounds,
                 rivals,
